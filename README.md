@@ -146,11 +146,12 @@ Each scene should contain the image sequence and COLMAP reconstruction outputs u
 ```text
 water3D/
 └── <scene>/
-    ├── images/
+    ├── clean_depth_maps/    # when available
     └── output/
+        ├── images/
         ├── sparse/
         ├── stereo/depth_maps/
-        └── fused.ply
+        └── fused.ply       # optional
 ```
 
 ## Benchmark Evaluation

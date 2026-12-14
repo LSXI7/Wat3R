@@ -39,11 +39,12 @@ evaluation/datasets/
         └── sparse/1/images.txt
 └── water3D/
     └── <scene>/
-        ├── images/
+        ├── clean_depth_maps/    # when available
         └── output/
+            ├── images/
             ├── sparse/
             ├── stereo/depth_maps/
-            └── fused.ply
+            └── fused.ply       # optional
 ```
 
 Example symbolic links:
@@ -102,10 +103,12 @@ python evaluation/evaluate_pose.py \
 
 ## Multiview Point Cloud
 
-The Water3D point-cloud evaluation samples `--num-views` frames from each scene,
-aligns the predicted point cloud to the COLMAP depth-derived point cloud with a
-single weighted similarity transform, and reports accuracy, completion, and
-normal consistency.
+The Water3D point-cloud evaluator reads reference depth from
+`clean_depth_maps/` when available and otherwise uses `output/stereo/depth_maps/`.
+It samples up to `--num-views` registered COLMAP views per scene (20 by default),
+then skips sampled views with missing RGB or depth files. Portrait RGB images
+and their reference geometry are transposed together. The evaluator uses a
+single weighted similarity transform to align the point clouds.
 
 ```bash
 python evaluation/evaluate_point.py \

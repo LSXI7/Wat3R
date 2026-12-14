@@ -234,17 +234,21 @@ class Water3DManyViewDataset:
         if not self.root.is_dir():
             raise FileNotFoundError(f"Water3D root not found: {self.root}")
 
-        scene_dirs = sorted([path for path in self.root.iterdir() if path.is_dir()], key=lambda path: natural_key(path.name))
+        scene_dirs = sorted(
+            (path for path in self.root.iterdir() if path.is_dir()),
+            key=lambda path: natural_key(path.name),
+        )
         for scene_root in scene_dirs:
             scene_name = scene_root.name
             if self.scene_filter and scene_name not in self.scene_filter:
                 continue
 
-            # image_dir = scene_root / "images"
-            # if not image_dir.is_dir():
-            image_dir = scene_root / "output" / "images"
-            depth_dir = scene_root / "output" / "stereo" / "depth_maps"
-            recon_dir = scene_root / "output" / "sparse"
+            image_dir = scene_root / "output/images"
+            recon_dir = scene_root / "output/sparse"
+            depth_dir = scene_root / "clean_depth_maps"
+            if not depth_dir.is_dir():
+                depth_dir = scene_root / "output/stereo/depth_maps"
+
             if not image_dir.is_dir() or not depth_dir.is_dir() or not recon_dir.is_dir():
                 continue
 
@@ -254,24 +258,26 @@ class Water3DManyViewDataset:
                 print(f"Skipping {scene_name}: failed to read COLMAP reconstruction ({exc})")
                 continue
 
+            registered = sorted(
+                ((osp.basename(image.name), image_id) for image_id, image in reconstruction.images.items()),
+                key=lambda frame: natural_key(frame[0]),
+            )
             frames = []
-            for image_id, image in reconstruction.images.items():
-                image_name = osp.basename(image.name)
-                if self._find_depth_path(depth_dir, image_name) is None:
-                    continue
-                if not (image_dir / image_name).is_file():
+            for index in uniform_sample_indices(len(registered), self.num_views):
+                image_name, image_id = registered[index]
+                depth_path = self._find_depth_path(depth_dir, image_name)
+                if depth_path is None or not (image_dir / image_name).is_file():
                     continue
                 frames.append(
                     {
                         "scene": scene_name,
                         "image_name": image_name,
                         "image_dir": image_dir,
-                        "depth_dir": depth_dir,
+                        "depth_path": depth_path,
                         "recon_dir": recon_dir,
                         "image_id": image_id,
                     }
                 )
-            frames.sort(key=lambda item: natural_key(item["image_name"]))
             if frames:
                 self.scenes.append(scene_name)
                 self.scene_frames[scene_name] = frames
@@ -286,13 +292,9 @@ class Water3DManyViewDataset:
                 return path
         return None
 
-    def _load_frame(self, frame: dict) -> dict | None:
+    def _load_frame(self, frame: dict) -> dict:
         image_name = frame["image_name"]
-        depth_path = self._find_depth_path(frame["depth_dir"], image_name)
-        if depth_path is None:
-            return None
-
-        depth_map = read_colmap_depth(depth_path)
+        depth_map = read_colmap_depth(frame["depth_path"])
         depth_map = threshold_depth_map(
             depth_map,
             min_percentile=self.min_depth_percentile,
@@ -319,14 +321,22 @@ class Water3DManyViewDataset:
             multiple=self.multiple,
         )
         points_3d, valid_mask = depthmap_to_world_points(depth_map, intrinsics, cam_to_world)
+        valid_mask &= np.isfinite(points_3d).all(axis=-1)
+        image = self.to_tensor(image)
+        if depth_map.shape[0] > depth_map.shape[1]:
+            image = image.swapaxes(1, 2)
+            depth_map = depth_map.swapaxes(0, 1)
+            points_3d = points_3d.swapaxes(0, 1)
+            valid_mask = valid_mask.swapaxes(0, 1)
+            intrinsics = intrinsics[[1, 0, 2]]
 
         return {
-            "img": self.to_tensor(image),
+            "img": image,
             "depthmap": depth_map,
             "camera_pose": cam_to_world,
             "camera_intrinsics": intrinsics,
             "pts3d": points_3d,
-            "valid_mask": valid_mask & np.isfinite(points_3d).all(axis=-1),
+            "valid_mask": valid_mask,
             "dataset": "Water3D",
             "label": frame["scene"],
             "instance": image_name,
@@ -335,12 +345,4 @@ class Water3DManyViewDataset:
 
     def __getitem__(self, index: int):
         scene = self.scenes[index]
-        frames = self.scene_frames[scene]
-        views = []
-        for frame_index in uniform_sample_indices(len(frames), self.num_views):
-            frame = self._load_frame(frames[frame_index])
-            if frame is not None:
-                views.append(frame)
-        if not views:
-            raise RuntimeError(f"No valid views found for scene {scene}")
-        return views
+        return [self._load_frame(frame) for frame in self.scene_frames[scene]]
