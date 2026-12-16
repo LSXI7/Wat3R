@@ -39,28 +39,20 @@ def _backproject_depth(depth_ref: torch.Tensor, intrinsics_ref: torch.Tensor, pi
 def _project_teacher_depth_to_student_views(
     teacher_depth: torch.Tensor,
     student_depth: torch.Tensor,
-    student_conf: torch.Tensor,
     intrinsics: torch.Tensor,
     extrinsics: torch.Tensor,
     static_mask: torch.Tensor,
     ref_idx: int,
     detach_teacher: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if student_depth.ndim == 5 and student_depth.shape[2] != 1:
         batch_size, num_views, height, width, _ = student_depth.shape
         student_depth = student_depth.permute(0, 1, 4, 2, 3).contiguous()
         teacher_depth = teacher_depth.permute(0, 1, 4, 2, 3).contiguous()
     else:
         batch_size, num_views, _, height, width = student_depth.shape
-    if student_conf.ndim == 5:
-        if student_conf.shape[-1] == 1:
-            student_conf = student_conf[..., 0]
-        elif student_conf.shape[2] == 1:
-            student_conf = student_conf[:, :, 0]
-
     device = student_depth.device
     student_depth = student_depth.to(torch.float32)
-    student_conf = student_conf.to(device=device, dtype=torch.float32)
     teacher_depth = teacher_depth.to(device=device, dtype=torch.float32)
     intrinsics = intrinsics.to(device=device, dtype=torch.float32)
     extrinsics = extrinsics.to(device=device, dtype=torch.float32)
@@ -105,15 +97,6 @@ def _project_teacher_depth_to_student_views(
         align_corners=True,
     )[:, 0].reshape(batch_size, num_views, height, width)
 
-    student_conf_flat = student_conf.reshape(batch_size * num_views, 1, height, width)
-    sampled_student_conf = F.grid_sample(
-        student_conf_flat,
-        sample_grid,
-        mode="bilinear",
-        padding_mode="zeros",
-        align_corners=True,
-    )[:, 0].reshape(batch_size, num_views, height, width)
-
     mask_flat = mask_bool.reshape(batch_size * num_views, 1, height, width).to(dtype=sample_grid.dtype)
     sampled_mask = F.grid_sample(
         mask_flat,
@@ -126,7 +109,7 @@ def _project_teacher_depth_to_student_views(
     weight = mask_ref.unsqueeze(1) & sampled_mask & (projected_depth > 0)
     view_ids = torch.arange(num_views, device=device).view(1, num_views, 1, 1)
     weight = weight & (view_ids != ref_idx)
-    return weight, projected_depth, sampled_student_depth, sampled_student_conf
+    return weight, projected_depth, sampled_student_depth
 
 
 def static_geometry_loss(
@@ -141,7 +124,10 @@ def static_geometry_loss(
 ) -> dict[str, torch.Tensor]:
     student_depth = student_out["depth"]
     teacher_depth = teacher_out["depth"]
-    student_conf = student_out["depth_conf"]
+    # The original Wat3R objective uses the unwarped student confidence for every reference.
+    student_conf = student_out["depth_conf"].float()
+    if student_conf.ndim == 5:
+        student_conf = student_conf.squeeze(-1) if student_conf.shape[-1] == 1 else student_conf.squeeze(2)
     _, num_views, _, _, _ = student_depth.shape
 
     loss_conf_all = 0.0
@@ -149,10 +135,9 @@ def static_geometry_loss(
     loss_reg_all = 0.0
 
     for ref_idx in range(num_views):
-        weight, projected_depth, sampled_student_depth, sampled_student_conf = _project_teacher_depth_to_student_views(
+        weight, projected_depth, sampled_student_depth = _project_teacher_depth_to_student_views(
             teacher_depth=teacher_depth,
             student_depth=student_depth,
-            student_conf=student_conf,
             intrinsics=teacher_out["intrinsics"],
             extrinsics=teacher_out["extrinsics"],
             static_mask=static_mask,
@@ -168,8 +153,8 @@ def static_geometry_loss(
                 sampled_student_depth.unsqueeze(-1),
                 projected_depth.to(torch.float32).unsqueeze(-1),
                 weight,
-                conf=sampled_student_conf,
-                gradient_loss_fn=gradient_loss_fn,
+                conf=student_conf,
+                gradient_loss_fn=gradient_loss_fn or "",
                 gamma=gamma,
                 alpha=alpha,
                 valid_range=valid_range,

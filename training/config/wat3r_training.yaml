@@ -294,7 +294,7 @@ model:
     start_unlabel: 6400
     start_ema: 500
     enable_no_label_up: true
-    enable_64: true
+    enable_64: false
     global_rotation: true
     enable_static_mask: true
     static_mask_visibility_tolerance: 2

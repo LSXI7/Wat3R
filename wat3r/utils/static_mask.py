@@ -13,41 +13,36 @@ def depth_foreground_mask(
     depth: torch.Tensor,
     num_iters: int = 20,
     clip_percentiles: tuple[float, float] = (1.0, 99.0),
+    *,
+    threshold_scale: float = 0.9,
 ) -> torch.Tensor:
     """Split each depth map with 1-D K-means and return the nearer cluster."""
     if depth.ndim != 4:
         raise ValueError(f"Expected depth with shape (B, S, H, W), got {tuple(depth.shape)}")
 
-    masks = torch.zeros_like(depth, dtype=torch.bool)
-    flat_depth = depth.reshape(-1, depth.shape[-2] * depth.shape[-1])
-    flat_masks = masks.reshape_as(flat_depth)
+    # Compute per-frame clusters in parallel. A reshaped output view can be a
+    # copy for 90/270-degree rotations, so form and return the mask directly.
+    values = depth.float().flatten(2)
+    valid = torch.isfinite(values) & (values > 0)
+    samples = values.masked_fill(~valid, torch.nan)
+    quantiles = values.new_tensor(clip_percentiles) / 100.0
+    low, high = torch.nanquantile(samples, quantiles, dim=-1, keepdim=True)
+    samples = samples.clamp(low, high).masked_fill(~valid, 0.0)
 
-    for frame_idx, values in enumerate(flat_depth):
-        valid = torch.isfinite(values) & (values > 0)
-        samples = values[valid]
-        if samples.numel() == 0:
-            continue
+    center_a, center_b = low, high
+    for _ in range(num_iters):
+        nearer = (samples - center_a).abs() <= (samples - center_b).abs()
+        assign_a = nearer & valid
+        assign_b = ~nearer & valid
+        count_a = assign_a.sum(dim=-1, keepdim=True)
+        count_b = assign_b.sum(dim=-1, keepdim=True)
+        mean_a = (samples * assign_a).sum(dim=-1, keepdim=True) / count_a.clamp_min(1)
+        mean_b = (samples * assign_b).sum(dim=-1, keepdim=True) / count_b.clamp_min(1)
+        center_a = torch.where(count_a > 0, mean_a, center_a)
+        center_b = torch.where(count_b > 0, mean_b, center_b)
 
-        low, high = clip_percentiles
-        low_value = torch.quantile(samples, low / 100.0)
-        high_value = torch.quantile(samples, high / 100.0)
-        samples = samples.clamp(low_value, high_value)
-
-        center_a = samples.min()
-        center_b = samples.max()
-        for _ in range(num_iters):
-            assign_a = (samples - center_a).abs() <= (samples - center_b).abs()
-            if assign_a.any():
-                center_a = samples[assign_a].mean()
-            if (~assign_a).any():
-                center_b = samples[~assign_a].mean()
-
-        foreground_center = torch.minimum(center_a, center_b)
-        background_center = torch.maximum(center_a, center_b)
-        threshold = 0.5 * (foreground_center + background_center) * 0.9
-        flat_masks[frame_idx] = valid & (values < threshold)
-
-    return masks
+    threshold = 0.5 * (center_a + center_b) * threshold_scale
+    return (valid & (values < threshold)).reshape_as(depth)
 
 
 @torch.no_grad()
@@ -76,6 +71,10 @@ def build_static_masks(
     if num_frames < 2:
         raise ValueError("Dynamic separation requires at least two input frames")
 
+    # Unprojection produces float32 points. Use matching cameras for projection.
+    depth = depth.float()
+    extrinsics = extrinsics.to(depth).contiguous()
+    intrinsics = intrinsics.to(depth)
     world_points, _, valid_depth = unproject_depth_map_to_point_map_bs(
         depth, extrinsics, intrinsics
     )
@@ -155,12 +154,10 @@ def _build_frame_static_mask(
 
     depth_consistent = torch.zeros_like(inside)
     for offset_x, offset_y in ((0, 0), (1, 0), (0, 1), (1, 1)):
-        sample_pixels = safe_pixels + torch.tensor(
-            (offset_x, offset_y), device=safe_pixels.device
-        )
-        sampled_depth = depths[
-            frame_indices, sample_pixels[..., 1], sample_pixels[..., 0]
-        ]
+        # A zero boundary allows pixels in the last row and column.
+        x = (safe_pixels[..., 0] + offset_x).clamp_max(width - 1)
+        y = (safe_pixels[..., 1] + offset_y).clamp_max(height - 1)
+        sampled_depth = depths[frame_indices, y, x]
         depth_difference = (projected_depth - sampled_depth).abs()
         consistent = (
             torch.isfinite(sampled_depth)

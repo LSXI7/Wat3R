@@ -28,7 +28,7 @@ import time
 from datetime import timedelta
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 import torch.nn.functional as F
-from wat3r.utils.pose_enc import pose_encoding_to_extri_fov, pose_fov_to_intri
+from wat3r.utils.pose_enc import pose_encoding_to_extri_fov, pose_encoding_to_extri_intri, pose_fov_to_intri
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -123,8 +123,6 @@ class Trainer:
         self.limit_val_batches = limit_val_batches
         self.seed_value = seed_value
 
-        self.start_no_label = False
-
         if debug:
             self.save_no_label_data = True
         else:
@@ -218,10 +216,6 @@ class Trainer:
         missing, unexpected = self.model.load_state_dict(
             model_state_dict, strict=self.checkpoint_conf.strict
         )
-        # if self.use_ema:
-        #     self.ema_model.load_state_dict(
-        #         model_state_dict, strict=self.checkpoint_conf.strict
-        #     )
         if self.rank == 0:
             logging.info(
                 f"Model state loaded. Missing keys: {missing or 'None'}. Unexpected keys: {unexpected or 'None'}.")
@@ -265,11 +259,14 @@ class Trainer:
                 self.scaler.load_state_dict(checkpoint["scaler"])
                 logging.info(f"AMP scaler state loaded (rank {self.rank})")
 
-        if self.use_ema and "ema_models" in checkpoint:
+        if self.use_ema and checkpoint.get("ema_models") is not None:
             missing_ema, unexpected_ema = self.ema_model.load_state_dict(checkpoint["ema_models"], strict=False)
             if self.rank == 0:
                 logging.info(
                     f"EMA state loaded. Missing: {missing_ema or 'None'}. Unexpected: {unexpected_ema or 'None'}.")
+        elif self.use_ema:
+            # The teacher was copied before the pretrained student was loaded.
+            self.ema_model.load_state_dict(self.model.state_dict())
 
     def _setup_device(self, device: str):
         """Sets up the device for training (CPU or CUDA)."""
@@ -317,7 +314,8 @@ class Trainer:
                 getattr(self.ema_conf, "momentum_schedule", "constant"))
             self.ema_update_every = int(getattr(self.ema_conf, "update_every", 1))
             self.ema_start_unlabel = int(getattr(self.ema_conf, "start_unlabel", 1000))
-            self.ema_start_ema = int(getattr(self.ema_conf, "start_ema", 500))
+            # A teacher must be ready by the first possible unlabeled batch.
+            self.ema_start_ema = min(int(getattr(self.ema_conf, "start_ema", 500)), self.ema_start_unlabel)
             self.enable_no_label_up = bool(getattr(self.ema_conf, "enable_no_label_up", False))
             self.enable_64 = bool(getattr(self.ema_conf, "enable_64", False))
             self.global_rotation = bool(getattr(self.ema_conf, "global_rotation", False))
@@ -534,9 +532,11 @@ class Trainer:
         while self.epoch < self.max_epochs:
             set_seeds(self.seed_value + self.epoch * 100, self.max_epochs, self.distributed_rank)
 
-            dataloader = self.train_dataset.get_loader(epoch=int(self.epoch + self.distributed_rank))
-            if self.use_ema and self.start_no_label:
-                dataloader.batch_sampler.use_no_label = True
+            dataloader = self.train_dataset.get_loader(
+                epoch=int(self.epoch + self.distributed_rank),
+                train_step=self.steps["train"],
+                start_unlabel=self.ema_start_unlabel if self.use_ema else None,
+            )
 
             self.train_epoch(dataloader)
 
@@ -694,35 +694,14 @@ class Trainer:
             if self.limit_train_batches is None
             else self.limit_train_batches
         )
-        # if self.use_ema:
-        #     train_iter = iter(train_loader)
         if self.gradient_clipper is not None:
             # setup gradient clipping at the beginning of training
             self.gradient_clipper.setup_clipping(self.model)
-        # data_iter_indeed = 0
         for data_iter, batch in enumerate(train_loader):
-            # data_iter = data_iter_indeed
-            if self.use_ema:
-                # print("self.steps['train']",self.steps['train'])
-                # print('self.ema_start_step',self.ema_start_step)
-                if self.steps['train'] < self.ema_start_unlabel:
-                    # while ('extrinsics' not in batch):
-                    #     batch = next(train_iter)
-                    # if 'extrinsics' not in batch:
-                    #     continue
-                    assert 'extrinsics' in batch
-                elif self.steps['train'] == self.ema_start_unlabel:
-                    train_loader.batch_sampler.use_no_label = True
-                    self.start_no_label = True
-                # if self.steps['train'] == 30:
-                #     train_loader.dataset.base_dataset.datasets[0].min_teacher_num_images= 24
-
-            # data_iter_indeed += 1
-            # if data_iter<=270:
-            #     continue
-
             if data_iter > limit_train_batches:
                 break
+            if self.use_ema and self.steps[phase] < self.ema_start_unlabel:
+                assert self.ema_use_label in batch, "Unlabeled batch during supervised warm-up"
 
             # measure data loading time
             data_time.update(time.time() - end)
@@ -742,8 +721,7 @@ class Trainer:
                 chunked_batches = chunk_batch_for_accum_steps(batch, accum_steps)
 
             t_temp = 1.0
-            if self.use_ema and self.enable_no_label_up:
-                max_step = self.ema_start_unlabel * 2  # 20
+            if self.use_ema and self.enable_no_label_up and self.ema_start_unlabel > 0:
                 now_step = self.steps[phase]
                 t_temp *= (now_step - self.ema_start_unlabel) / self.ema_start_unlabel
                 t_temp = max(0., t_temp)
@@ -752,6 +730,8 @@ class Trainer:
             self._run_steps_on_batch_chunks(
                 chunked_batches, phase, loss_meters, t_temp=t_temp
             )
+            # Each sampled batch is one training step, regardless of the number of chunks.
+            self.steps[phase] += 1
 
             # compute gradient and do SGD step
             assert data_iter <= limit_train_batches  # allow for off by one errors
@@ -923,9 +903,8 @@ class Trainer:
                 batch_size = chunked_batch["ids"].shape[0]
 
                 if not math.isfinite(loss.item()):
-                    error_msg = f"Loss is {loss.item()}, attempting to stop training"
-                    logging.error(error_msg)
-                    return
+                    # Never advance the warm-up schedule on a partial batch.
+                    raise FloatingPointError(f"Non-finite loss at training step {self.steps[phase]}: {loss.item()}")
 
                 loss /= accum_steps
                 self.scaler.scale(loss).backward()
@@ -977,260 +956,96 @@ class Trainer:
 
         return batch
 
-    def _process_extrinsic(self, extrinsic, R_matrixs):
-        R_old = extrinsic[..., :3, :3]  # (6, 2, 3, 3)
-        # print('R_old',R_old.dtype)
-        t_old = extrinsic[..., :3, 3:]  # (6, 2, 3, 1)
-        # print('t_old',t_old.dtype)
-        R_new = R_matrixs
-        # print('R_new',R_new.dtype)
-        R_rot = R_new @ R_old  # (6, 2, 3, 3)
-        # print('R_rot',R_rot.dtype)
-
-        t_rot = R_new @ t_old  # (6, 2, 3, 1)
-        # print('t_rot',t_rot.dtype)
-
-        extrinsic_rot = torch.cat([R_rot, t_rot], dim=-1)  # (6, 2, 3, 4)
-        # print('extrinsic_rot',extrinsic_rot.dtype)
-        return extrinsic_rot
-
-    def _process_fov(self,
-                     fov_h: torch.Tensor,
-                     fov_w: torch.Tensor,
-                     R_matrixs: torch.Tensor):
-        """
-        fov_h, fov_w: (B, S)
-        R_matrixs:    (B, S, 3, 3)
-
-        :
-            fov_h_rot, fov_w_rot: ""/
-        """
-        swap_mask = (R_matrixs[..., 0, 1].abs() > 0.5) | (R_matrixs[..., 1, 0].abs() > 0.5)
-
-        fov_h_rot = torch.where(swap_mask, fov_w, fov_h)
-        fov_w_rot = torch.where(swap_mask, fov_h, fov_w)
-
-        return fov_h_rot, fov_w_rot
-
-    def _process_depth(self, depth: torch.Tensor, depth_conf: torch.Tensor, rotate_label: torch.Tensor):
-        """
-        depth: (B, S, H, W, 1)
-        rotate_label: (B, S) , {0, 90, 180, 270}
-        """
-        B, S, H, W, _ = depth.shape
-        depth_2d = depth.clone()[..., 0]  # (B, S, H, W)
-        depth_conf_2d = depth_conf.clone()
-
-        depth_rot = torch.empty_like(depth_2d)
-        depth_conf_rot = torch.empty_like(depth_conf_2d)
-
-        for theta, k in zip([0, 90, 180, 270], [0, 1, 2, 3]):
-            mask = (rotate_label == theta)
-            if not mask.any():
+    @staticmethod
+    def _rotate_teacher_map(values, thetas, global_theta):
+        """Apply the student augmentations to a (B, S, H, W) map."""
+        size = values.shape[-2:]
+        rotated = torch.empty_like(values)
+        for k in range(4):
+            selected = thetas == 90 * k
+            if not selected.any():
                 continue
+            frames = torch.rot90(values[selected], k=k, dims=(-2, -1))
+            if frames.shape[-2:] != size:
+                if values.dtype == torch.bool:
+                    frames = F.interpolate(frames[:, None].float(), size=size, mode="nearest").bool()
+                else:
+                    frames = F.interpolate(frames[:, None], size=size, mode="bilinear", align_corners=False)
+                frames = frames[:, 0]
+            rotated[selected] = frames
 
-            d = depth_2d[mask]  # (N, H, W)
-            d_conf = depth_conf_2d[mask]
-
-            if k == 0:
-                d_rot = d
-                d_conf_rot = d_conf
-            else:
-                d_rot = torch.rot90(d, k=k, dims=(-2, -1))
-                d_conf_rot = torch.rot90(d_conf, k=k, dims=(-2, -1))
-            d_rot = d_rot.unsqueeze(1)
-            d_conf_rot = d_conf_rot.unsqueeze(1)
-
-            if d_rot.shape[-2:] != (H, W):
-                d_rot = F.interpolate(d_rot, size=(H, W), mode='bilinear', align_corners=False)
-                d_conf_rot = F.interpolate(d_conf_rot, size=(H, W), mode='bilinear', align_corners=False)
-
-            d_rot = d_rot.squeeze(1)
-            d_conf_rot = d_conf_rot.squeeze(1)
-            # print('theta,k', theta, k)
-            # print('d_rot', d_rot.shape)
-            # print('d_conf_rot', d_conf_rot.shape)
-            # theta,k 0 0
-            # d_rot torch.Size([2, 308, 518])
-            # theta,k 90 1
-            # d_rot torch.Size([1, 518, 308])
-            # class_mode normal
-            # theta,k 180 2
-            # d_rot torch.Size([1, 308, 518])
-            # theta,k 270 3
-            # d_rot torch.Size([3, 518, 308])
-
-            depth_rot[mask] = d_rot
-            depth_conf_rot[mask] = d_conf_rot
-
-        return depth_rot.unsqueeze(-1), depth_conf_rot  # (B, S, H, W, 1)
-
-    def _process_depth_global(self, depth: torch.Tensor, depth_conf: torch.Tensor, rotate_label: int):
-        """
-        depth: (B, S, H, W, 1)
-        rotate_label: (B, S) , {0, 90, 180, 270}
-        """
-        # B, S, H, W, _ = depth.shape
-        depth_rot = torch.rot90(depth, k=rotate_label // 90, dims=(2, 3))
-        depth_conf = torch.rot90(depth_conf, k=rotate_label // 90, dims=(2, 3))
-
-        # depth_conf_2d = depth_conf
-
-        return depth_rot, depth_conf  # (B, S, H, W, 1)
+        # Global rotation changes the student image dimensions without resizing.
+        if global_theta:
+            rotated = torch.rot90(rotated, k=global_theta // 90, dims=(-2, -1))
+        return rotated.contiguous()
 
     def _build_teacher_static_masks(self, teacher_out: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        depth = teacher_out["depth"].clone()
-        if depth.ndim == 5 and depth.shape[-1] == 1:
-            depth = depth.squeeze(-1)
-
+        depth = teacher_out["depth"].squeeze(-1).float()
+        extrinsics, intrinsics = pose_encoding_to_extri_intri(
+            teacher_out["pose_enc"].float(), image_size_hw=depth.shape[-2:]
+        )
         candidate_masks = None
         if self.static_mask_use_foreground:
-            candidate_masks = depth_foreground_mask(depth)
+            # Training uses the midpoint between the two depth clusters.
+            candidate_masks = depth_foreground_mask(depth, threshold_scale=1.0)
 
-        static_masks = build_static_masks(
+        return build_static_masks(
             depth=depth,
-            extrinsics=teacher_out["extrinsic"],
-            intrinsics=teacher_out["intrinsic"],
+            extrinsics=extrinsics,
+            intrinsics=intrinsics,
             candidate_masks=candidate_masks,
             visibility_tolerance=self.static_mask_visibility_tolerance,
             relative_depth_threshold=self.static_mask_relative_depth_threshold,
             boundary=self.static_mask_boundary,
         )
-        return static_masks
 
     def _process_rotation(self, batch, teacher_out, image_size):
-        R_matrixs = batch['R_matrixs'].clone()
-
-        # print('teacher_extrinsic',teacher_extrinsic.dtype)
-        # print('teacher_fov_h',teacher_fov_h.dtype)
-        # print('extrinsic', teacher_extrinsic.shape)
-        # print('teacher_fov_h', teacher_fov_h.shape)
-        # print('teacher_fov_w', teacher_fov_w.shape)
-        # print('R_matrixs', R_matrixs.shape)
-        teacher_depth = teacher_out["depth"].clone()
-        teacher_depth_conf = teacher_out["depth_conf"].clone()
-        rotate_label = batch['thetas'].clone()
+        # Camera rotation may use double precision. Unprojection and loss use FP32.
+        dtype = torch.float64 if self.enable_64 else torch.float32
+        extrinsic, fov_h, fov_w = pose_encoding_to_extri_fov(teacher_out["pose_enc"].to(dtype))
+        rotation = batch["R_matrixs"].to(extrinsic)
+        global_theta = 0
         if self.global_rotation:
-            # print('batch', batch.keys())
-            global_thetas = batch['global_thetas']
-            global_R_matrixs = batch['global_R_matrixs'].clone()
-        if not self.enable_64:
-            teacher_extrinsic, teacher_fov_h, teacher_fov_w = pose_encoding_to_extri_fov(
-                teacher_out["pose_enc"].clone())
-            student_extrinsic = self._process_extrinsic(extrinsic=teacher_extrinsic, R_matrixs=R_matrixs)
-            student_fov_h, student_fov_w = self._process_fov(fov_h=teacher_fov_h, fov_w=teacher_fov_w,
-                                                             R_matrixs=R_matrixs)
+            rotation = batch["global_R_matrixs"].to(extrinsic) @ rotation
+            global_theta = batch["global_thetas"]
 
-            if self.global_rotation:
-                student_extrinsic = self._process_extrinsic(extrinsic=student_extrinsic, R_matrixs=global_R_matrixs)
-                student_fov_h, student_fov_w = self._process_fov(fov_h=student_fov_h, fov_w=student_fov_w,
-                                                                 R_matrixs=global_R_matrixs)
-            student_intrinsic = pose_fov_to_intri(fov_h=student_fov_h, fov_w=student_fov_w, image_size_hw=image_size)
-        else:
-            with torch.autocast('cuda', dtype=torch.float64):  # 
-                teacher_extrinsic, teacher_fov_h, teacher_fov_w = pose_encoding_to_extri_fov(
-                    teacher_out["pose_enc"].clone())
-                # print('teacher_extrinsic',teacher_extrinsic.dtype)
-                student_extrinsic = self._process_extrinsic(extrinsic=teacher_extrinsic, R_matrixs=R_matrixs)
-                student_fov_h, student_fov_w = self._process_fov(fov_h=teacher_fov_h, fov_w=teacher_fov_w,
-                                                                 R_matrixs=R_matrixs)
-
-                if self.global_rotation:
-                    student_extrinsic = self._process_extrinsic(extrinsic=student_extrinsic, R_matrixs=global_R_matrixs)
-                    student_fov_h, student_fov_w = self._process_fov(fov_h=student_fov_h, fov_w=student_fov_w,
-                                                                     R_matrixs=global_R_matrixs)
-
-                student_intrinsic = pose_fov_to_intri(fov_h=student_fov_h, fov_w=student_fov_w,
-                                                      image_size_hw=image_size)
-        # print('student_intrinsic',student_intrinsic.dtype)
-        # print('student_extrinsic',student_extrinsic.dtype)
-        # print('teacher_extrinsic',teacher_extrinsic.dtype)
-
-        # print('R_matrixs', R_matrixs.dtype)
-        # print('student_extrinsic', student_extrinsic.dtype)
-        # print('student_extrinsic', student_extrinsic.shape)
-
-        # print('student_fov_h', student_fov_h.shape)
-        # print('student_fov_w', student_fov_w.shape)
-        # extrinsic torch.Size([2, 5, 3, 4])
-        # teacher_fov_h torch.Size([2, 5])
-        # teacher_fov_w torch.Size([2, 5])
-        # R_matrixs torch.Size([2, 5, 3, 3])
-        # student_extrinsic torch.Size([2, 5, 3, 4])
-        # student_fov_h torch.Size([2, 5])
-        # student_fov_w torch.Size([2, 5])
-        student_depth, student_depth_conf = self._process_depth(depth=teacher_depth, depth_conf=teacher_depth_conf,
-                                                                rotate_label=rotate_label)
-
-        if self.global_rotation:
-            student_depth, student_depth_conf = self._process_depth_global(depth=student_depth,
-                                                                           depth_conf=student_depth_conf,
-                                                                           rotate_label=global_thetas)
-
-        teacher_out['depth'] = student_depth
-        teacher_out['depth_conf'] = student_depth_conf
-        teacher_out['intrinsic'] = student_intrinsic
-        teacher_out['extrinsic'] = student_extrinsic
+        swap = rotation[..., 0, 1].abs() > 0.5
+        intrinsic = pose_fov_to_intri(
+            fov_h=torch.where(swap, fov_w, fov_h),
+            fov_w=torch.where(swap, fov_h, fov_w),
+            image_size_hw=image_size,
+        )
+        teacher_out["extrinsic"] = (rotation @ extrinsic).float()
+        teacher_out["intrinsic"] = intrinsic.float()
+        thetas = batch["thetas"]
+        teacher_out["depth"] = self._rotate_teacher_map(
+            teacher_out["depth"].squeeze(-1).float(), thetas, global_theta
+        ).unsqueeze(-1)
+        teacher_out["depth_conf"] = self._rotate_teacher_map(
+            teacher_out["depth_conf"].float(), thetas, global_theta
+        )
+        if "static_masks" in teacher_out:
+            teacher_out["static_masks"] = self._rotate_teacher_map(
+                teacher_out["static_masks"], thetas, global_theta
+            )
         return teacher_out
 
     def _process_teacher_out(self, batch, teacher_out):
-        # # print('teacher_out', teacher_out.keys())
-        # pose_enc=teacher_out['pose_enc']
-        # # print('pose_enc',pose_enc.shape)
-        # depth=teacher_out['depth']
-        # # print('depth',depth.shape)
-        # depth_conf=teacher_out['depth_conf']
-        # # print('depth_conf',depth_conf.shape)
-        # ids=batch['ids']
-        # # print('idx',ids)
-        teacher_ids = batch['teacher_ids']
-        # print('teacher_ids',teacher_ids)
-        mapping = batch['mapping']
-        # print('mapping',mapping)
-        # print('mapping',mapping.shape)
-
-        B, S = mapping.shape
-        mapped_out = {}
-        for k in teacher_out.keys():
-            v = teacher_out[k]
-            if v.dim() == 3:
-                # [B, T, C] -> [B, N, C]
-                index = mapping.unsqueeze(-1).expand(-1, -1, v.size(-1))  # [B, N, C]
-                mapped_v = torch.gather(v, dim=1, index=index)  # [B, N, C]
-
-            elif v.dim() == 5:
-                # [B, T, H, W, C] -> [B, N, H, W, C]
-                Bv, Tv, H, W, C = v.shape
-                assert Tv == teacher_ids.size(1)
-                index = mapping.view(B, S, 1, 1, 1).expand(-1, -1, H, W, C)  # [B, N, H, W, C]
-                mapped_v = torch.gather(v, dim=1, index=index)  # [B, N, H, W, C]
-
-            elif v.dim() == 4:
-                # [B, T, H, W] -> [B, N, H, W]
-                Bv, Tv, H, W = v.shape
-                assert Tv == teacher_ids.size(1)
-                index = mapping.view(B, S, 1, 1).expand(-1, -1, H, W)  # [B, N, H, W]
-                mapped_v = torch.gather(v, dim=1, index=index)  # [B, N, H, W]
-
-            else:
-                raise ValueError(f"Unexpected dim for {k}: {v.shape}")
-            # print('k',k,'mapped_v',mapped_v.shape)
-            mapped_out[k] = mapped_v
-        return mapped_out
+        """Select the same frames from each full teacher prediction and mask."""
+        mapping = batch["mapping"]
+        batch_indices = torch.arange(mapping.shape[0], device=mapping.device)[:, None]
+        return {key: value[batch_indices, mapping] for key, value in teacher_out.items()}
 
     def _process_teacher_batch_with_rotation(self, batch, teacher_out, image_size, pick=True):
-        assert 'point_masks' not in batch
-        new_teacher_out = {}
-        if pick:
-            teacher_out = self._process_teacher_out(batch=batch, teacher_out=teacher_out)
-
-        teacher_out = self._process_rotation(batch=batch, teacher_out=teacher_out, image_size=image_size)
+        assert "point_masks" not in batch
+        teacher_out = dict(teacher_out)
         if self.enable_static_mask:
+            # Visibility must be voted on by the full, unaugmented teacher sequence.
             teacher_out["static_masks"] = self._build_teacher_static_masks(teacher_out)
-        new_t_out = self.make_new_teacher_out(teacher_out=teacher_out)
-        new_teacher_out.update(new_t_out)
-
-        return new_teacher_out
+        if pick:
+            teacher_out = self._process_teacher_out(batch, teacher_out)
+        teacher_out = self._process_rotation(batch, teacher_out, image_size)
+        return self.make_new_teacher_out(teacher_out)
 
     def make_new_teacher_out(self, teacher_out):
         extrinsic = teacher_out['extrinsic'].clone()
@@ -1240,15 +1055,9 @@ class Trainer:
         depth_conf = teacher_out["depth_conf"].clone()
         point_masks = torch.ones_like(depth_conf, dtype=torch.bool)
 
-        if self.enable_64:
-            with torch.autocast('cuda', dtype=torch.float64):
-                world_points_from_depth, cam_points, valid_depth = unproject_depth_map_to_point_map_bs(
-                    depth_map, extrinsic, intrinsic
-                )
-        else:
-            world_points_from_depth, cam_points, valid_depth = unproject_depth_map_to_point_map_bs(
-                depth_map, extrinsic, intrinsic
-            )
+        world_points_from_depth, cam_points, valid_depth = unproject_depth_map_to_point_map_bs(
+            depth_map, extrinsic, intrinsic
+        )
         if "static_masks" in teacher_out:
             static_masks = teacher_out["static_masks"].clone().bool() & valid_depth
 
@@ -1261,10 +1070,6 @@ class Trainer:
                 point_masks=point_masks,
                 scale_by_points=False,
             )
-
-        if self.enable_64:
-            normalized_extrinsics = normalized_extrinsics.to(torch.float32)
-            normalized_world_points = normalized_world_points.to(torch.float32)
 
         teacher_labels = {
             "extrinsics": normalized_extrinsics,
@@ -1299,7 +1104,8 @@ class Trainer:
         self._update_and_log_scalars(log_data, phase, self.steps[phase], loss_meters)
         self._log_tb_visuals(log_data, phase, self.steps[phase])
 
-        self.steps[phase] += 1
+        if phase != "train":
+            self.steps[phase] += 1
         return loss_dict
 
     def rotate_tensor(self, images, angle):
@@ -1403,7 +1209,6 @@ class Trainer:
         log_data = {**s_out, **loss_dict, **batch}
         self._update_and_log_scalars(log_data, phase, self.steps[phase], loss_meters)
         self._log_tb_visuals(log_data, phase, self.steps[phase])
-        self.steps[phase] += 1
         return loss_dict
 
     def _save_tensor_while_training(self, phase, t_out, s_out, batch, save_name):

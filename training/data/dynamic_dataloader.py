@@ -113,11 +113,12 @@ class DynamicTorchDataset(ABC):
             only_depth_label_dataset_config=only_depth_label_dataset_config,
         )
 
-    def get_loader(self, epoch):
+    def get_loader(self, epoch, *, train_step=0, start_unlabel=None):
         logging.info(f"Building dynamic dataloader with epoch: {epoch}")
 
         # Set the epoch for the sampler
         self.sampler.set_epoch(epoch)
+        self.batch_sampler.set_unlabeled_schedule(train_step, start_unlabel)
         if hasattr(self.dataset, "epoch"):
             self.dataset.epoch = epoch
         if hasattr(self.dataset, "set_epoch"):
@@ -187,7 +188,8 @@ class DynamicBatchSampler(Sampler):
                 f"no-label and only-depth probabilities must sum to <= 1, got {self.p_no + self.p_only}"
             )
         self.p_norm = max(0.0, 1.0 - self.p_no - self.p_only)
-        self.use_no_label = self.p_no > 0.0 or self.p_only > 0.0
+        # A sampling probability alone must never start semi-supervised training.
+        self.first_unlabeled_batch = None
         logging.info(f'\nno-label data probability {self.p_no}, \n'
                      f'only-depth data probability {self.p_only},\n'
                      f'normal data probability {self.p_norm}\n'
@@ -212,6 +214,12 @@ class DynamicBatchSampler(Sampler):
 
         # Set the epoch for the sampler
         self.set_epoch(epoch + seed)
+
+    def set_unlabeled_schedule(self, train_step: int, start_unlabel: Optional[int]):
+        """Configure the next iterator before DataLoader starts prefetching."""
+        self.first_unlabeled_batch = (
+            None if start_unlabel is None else max(0, start_unlabel - train_step)
+        )
 
     def _decide_group_tag(self) -> str:
         """Sample one dataset group tag for the next dynamic batch."""
@@ -249,6 +257,8 @@ class DynamicBatchSampler(Sampler):
             Iterator yielding batches of indices with associated parameters.
         """
         sampler_iterator = iter(self.sampler)
+        first_unlabeled_batch = self.first_unlabeled_batch
+        batch_index = 0
 
         while True:
             try:
@@ -269,7 +279,7 @@ class DynamicBatchSampler(Sampler):
 
                 # Collect samples for the current batch
                 current_batch = []
-                if self.use_no_label:
+                if first_unlabeled_batch is not None and batch_index >= first_unlabeled_batch:
                     group_tag = self._decide_group_tag()
                 else:
                     group_tag = 'normal'
@@ -286,6 +296,7 @@ class DynamicBatchSampler(Sampler):
                     break  # No more data to yield
 
                 yield current_batch
+                batch_index += 1
 
             except StopIteration:
                 break  # End of sampler's iterator
